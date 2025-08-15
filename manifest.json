@@ -1,0 +1,29 @@
+{
+   "action": {
+      "default_icon": {
+         "19": "images/icon-19.png",
+         "38": "images/icon-38.png"
+      }
+   },
+   "background": {
+      "service_worker": "scripts/background.js"
+   },
+   "default_locale": "en",
+   "description": "Free Amazon keyword ranking & indexation check tool by AMZDataStudio - The most accurate Amazon seller tool for keyword research.",
+   "differential_fingerprint": "1.2b46a509f240ab469f8d9b8be94d9a5ecca7e9b2249b036a76081be39fe378cc",
+   "host_permissions": [ "*://*.amazon.ca/*", "*://*.amazon.com/*", "*://*.amazon.co.uk/*", "*://*.amazon.de/*", "*://*.amazon.fr/*", "*://*.amazon.es/*", "*://*.amazon.it/*", "*://*.amazon.co.jp/*", "*://*.amazon.in/*", "*://*.amazon.com.au/*", "*://*.amazon.com.mx/*", "*://*.amzdatastudio.com/*" ],
+   "icons": {
+      "128": "images/icon-128.png",
+      "16": "images/icon-16.png"
+   },
+   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzFnZkTll9Gc69kbGKRlM8PfEp1NfTdaHS/IUK1g77jALtjW/jbHt10mzk4kuJqJJHe4oYF2o0omH7AGyf18IqYlRCZzA+wTGZ2I6M6dDFlsUyjs6EIxnDz1oS1wnaH2dz+lIlNMzXJZPMf/BDwyplvmQQCYPCiNuTA22428gBsVc+N7Y20UOI1qVabWBGPbgNTFzxmVH7Bi7rkKqi0ZrKKsT8Oz/LDgndZ85frxRD5DDpJMZhBsE7s6Z09JuKLsIsu1+OuK8EY6c2jXYnrYVleErRsJsn4gkZqcPeG2K0ZIPmZ8j36NK/lKoyuUEm9zYRneh77HwCeVk4nwsNG8ebwIDAQAB",
+   "manifest_version": 3,
+   "name": "Amazon KW Index and Rank Tracker",
+   "oauth2": {
+      "client_id": "698734700157-pdq33j7rlaj6jus01cu5nqrlsoe2kvmj.apps.googleusercontent.com",
+      "scopes": [ "https://www.googleapis.com/auth/plus.login", "https://www.googleapis.com/auth/userinfo.profile", "https://www.googleapis.com/auth/userinfo.email" ]
+   },
+   "permissions": [ "unlimitedStorage", "identity" ],
+   "update_url": "https://clients2.google.com/service/update2/crx",
+   "version": "0.7.8"
+}
