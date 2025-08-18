@@ -18,17 +18,19 @@ var THROTTLE_CONFIG = {
     dp: 1,
   },
   // Random delay (jitter) before each request
-  jitterMsMin: 50,
-  jitterMsMax: 250,
+  jitterMsMin: 30,
+  jitterMsMax: 120,
   // Cooldown after a batch of requests
   cooldownEveryRequests: 100,
-  cooldownMsMin: 10000,
-  cooldownMsMax: 10000,
+  cooldownMsMin: 1000,
+  cooldownMsMax: 2000,
   // Backoff settings
-  backoffInitialMs: 1000,
+  backoffInitialMs: 800,
   backoffMaxMs: 60000,
   consecutiveFailureCooldownThreshold: 5,
   maxRetriesPerRequest: 3,
+  // Additional cooldown when many failures occur
+  failureCooldownMs: 4000,
 };
 
 function randomBetween(min, max) {
@@ -45,6 +47,8 @@ function sleep(ms) {
 var ThrottleManager = (function () {
   var active = { search: 0, dp: 0 };
   var queue = [];
+  var inflight = [];
+  var isAborting = false;
   var dynamicConcurrent = {
     search: THROTTLE_CONFIG.maxConcurrent.search,
     dp: THROTTLE_CONFIG.maxConcurrent.dp,
@@ -88,7 +92,7 @@ var ThrottleManager = (function () {
 
   function tryDispatch() {
     var now = Date.now();
-    if (coolingDownUntil > now || backoffUntil > now) {
+    if (isAborting || coolingDownUntil > now || backoffUntil > now) {
       scheduleTryDispatch();
       return;
     }
@@ -124,7 +128,10 @@ var ThrottleManager = (function () {
     consecutiveFailures += 1;
     consecutiveSuccessesSinceBackoff = 0;
     // Exponential backoff
-    backoffMs = backoffMs > 0 ? Math.min(backoffMs * 2, THROTTLE_CONFIG.backoffMaxMs) : THROTTLE_CONFIG.backoffInitialMs;
+    backoffMs =
+      backoffMs > 0
+        ? Math.min(backoffMs * 2, THROTTLE_CONFIG.backoffMaxMs)
+        : THROTTLE_CONFIG.backoffInitialMs;
     backoffUntil = Date.now() + backoffMs;
     // Reduce concurrency one notch for search (dp stays at 1)
     dynamicConcurrent.search = Math.max(
@@ -133,23 +140,31 @@ var ThrottleManager = (function () {
     );
     // Enter cooldown if too many failures
     if (consecutiveFailures >= THROTTLE_CONFIG.consecutiveFailureCooldownThreshold) {
-      var cd = randomBetween(THROTTLE_CONFIG.cooldownMsMin, THROTTLE_CONFIG.cooldownMsMax);
-      coolingDownUntil = Date.now() + cd;
+      // fixed 5s cooldown when repeated failures occur
+      coolingDownUntil = Date.now() + (THROTTLE_CONFIG.failureCooldownMs || 5000);
       consecutiveFailures = 0; // reset
     }
   }
 
   function afterRequest() {
     totalRequestsSinceCooldown += 1;
-    if (totalRequestsSinceCooldown % THROTTLE_CONFIG.cooldownEveryRequests === 0) {
-      var cd = randomBetween(THROTTLE_CONFIG.cooldownMsMin, THROTTLE_CONFIG.cooldownMsMax);
+    if (
+      totalRequestsSinceCooldown % THROTTLE_CONFIG.cooldownEveryRequests === 0
+    ) {
+      var cd = randomBetween(
+        THROTTLE_CONFIG.cooldownMsMin,
+        THROTTLE_CONFIG.cooldownMsMax
+      );
       coolingDownUntil = Date.now() + cd;
     }
   }
 
   function runTask(task) {
     active[task.type] += 1;
-    var jitter = randomBetween(THROTTLE_CONFIG.jitterMsMin, THROTTLE_CONFIG.jitterMsMax);
+    var jitter = randomBetween(
+      THROTTLE_CONFIG.jitterMsMin,
+      THROTTLE_CONFIG.jitterMsMax
+    );
     sleep(jitter)
       .then(function () {
         return new Promise(function (resolve, reject) {
@@ -157,8 +172,8 @@ var ThrottleManager = (function () {
           if (typeof task.data === "string" && task.data.length > 0) {
             finalUrl += (finalUrl.indexOf("?") === -1 ? "?" : "&") + task.data;
           }
-      $.ajax({
-        type: "GET",
+          var jq = $.ajax({
+      type: "GET",
             url: finalUrl,
             timeout: 15000,
             success: function (resp) {
@@ -166,13 +181,22 @@ var ThrottleManager = (function () {
             },
             error: function (xhr) {
               reject(xhr);
-                },
-              });
+            },
+          });
+          inflight.push(jq);
         });
       })
       .then(function (html) {
         active[task.type] -= 1;
         afterRequest();
+        // prune inflight to keep only active XHRs (readyState 1-3)
+        inflight = inflight.filter(function (x) {
+          try {
+            return x && x.readyState > 0 && x.readyState < 4;
+          } catch (e) {
+            return false;
+          }
+        });
         if (detectCaptcha(html)) {
           // treat as failure to trigger backoff
           adjustOnFailure();
@@ -191,10 +215,22 @@ var ThrottleManager = (function () {
       .catch(function (err) {
         active[task.type] -= 1;
         afterRequest();
-        adjustOnFailure();
-        if (task.retries < THROTTLE_CONFIG.maxRetriesPerRequest) {
-          task.retries += 1;
-          queue.push(task);
+        // prune inflight to keep only active XHRs (readyState 1-3)
+        inflight = inflight.filter(function (x) {
+          try {
+            return x && x.readyState > 0 && x.readyState < 4;
+          } catch (e) {
+            return false;
+          }
+        });
+        if (!isAborting) {
+          adjustOnFailure();
+          if (task.retries < THROTTLE_CONFIG.maxRetriesPerRequest) {
+            task.retries += 1;
+            queue.push(task);
+          } else {
+            task.reject(err);
+          }
         } else {
           task.reject(err);
         }
@@ -204,12 +240,44 @@ var ThrottleManager = (function () {
 
   function enqueue(type, url, data) {
     return new Promise(function (resolve, reject) {
-      queue.push({ type: type, url: url, data: data, resolve: resolve, reject: reject, retries: 0 });
+      queue.push({
+        type: type,
+        url: url,
+        data: data,
+        resolve: resolve,
+        reject: reject,
+        retries: 0,
+      });
       tryDispatch();
     });
   }
 
-  return { enqueue: enqueue };
+  function abortAll() {
+    isAborting = true;
+    // clear pending tasks and abort inflight XHRs
+    queue.length = 0;
+    inflight.forEach(function (jq) {
+      try {
+        jq && jq.abort && jq.abort();
+      } catch (e) {}
+    });
+    inflight.length = 0;
+  }
+
+  function reset() {
+    isAborting = false;
+    queue.length = 0;
+    backoffUntil = 0;
+    backoffMs = 0;
+    coolingDownUntil = 0;
+    totalRequestsSinceCooldown = 0;
+    consecutiveFailures = 0;
+    consecutiveSuccessesSinceBackoff = 0;
+    dynamicConcurrent.search = THROTTLE_CONFIG.maxConcurrent.search;
+    dynamicConcurrent.dp = THROTTLE_CONFIG.maxConcurrent.dp;
+  }
+
+  return { enqueue: enqueue, abortAll: abortAll, reset: reset };
 })();
 
 function throttleGet(type, url, data) {
@@ -237,7 +305,7 @@ function getAsinVariations(asin, country) {
             var parsed = JSON.parse(dimensionMap);
             variations = Object.values(parsed);
           }
-          
+
           // Try to get parent ASIN
           var parentMatch = response.match(/parentAsin" : "(.*)",\n/);
           if (parentMatch && parentMatch[1]) {
@@ -246,15 +314,15 @@ function getAsinVariations(asin, country) {
         } catch (e) {
           // Ignore parsing errors
         }
-        
+
         // Always include the original ASIN
         variations.push(asin);
-        
+
         // Remove duplicates
-        var unique = variations.filter(function(v, i, a) {
+        var unique = variations.filter(function (v, i, a) {
           return a.indexOf(v) === i;
         });
-        
+
         resolve(unique);
       })
       .catch(function () {
@@ -265,18 +333,26 @@ function getAsinVariations(asin, country) {
 }
 
 // Get rank for a keyword
-function getRankForKeyword(asinVariations, keyword, country, maxPages, checkVariations) {
+function getRankForKeyword(
+  asinVariations,
+  keyword,
+  country,
+  maxPages,
+  checkVariations
+) {
   maxPages = maxPages || 20;
-  
-  return new Promise(function(resolve) {
+
+  return new Promise(function (resolve) {
     if (asinVariations[0] === "ERROR") {
       resolve("ASIN取得エラー");
       return;
     }
-    
+
     // Use only the first ASIN if not checking variations
-    var asinsToCheck = checkVariations ? asinVariations : [asinVariations[asinVariations.length - 1]];
-    
+    var asinsToCheck = checkVariations
+      ? asinVariations
+      : [asinVariations[asinVariations.length - 1]];
+
     function searchPage(page, totalPosition) {
       throttleGet(
         "search",
@@ -288,27 +364,41 @@ function getRankForKeyword(asinVariations, keyword, country, maxPages, checkVari
           var position = 0;
           var found = false;
           var foundAsin = null;
-          
+          var foundPositionInPage = 0;
+
           // Find all product results
-          var results = $html.find("[data-component-type='s-search-result']").get()
-            .filter(function(el) {
+          var results = $html
+            .find("[data-component-type='s-search-result']")
+                                    .get()
+            .filter(function (el) {
               // Filter out sponsored products and special sections
-              return $(el).find(".s-sponsored-header").length === 0 &&
-                     !$(el).text().toLowerCase().match(/Sponsored|スポンサー/gi);
+              return (
+                $(el).find(".s-sponsored-header").length === 0 &&
+                !$(el)
+                                          .text()
+                                          .toLowerCase()
+                                          .match(
+                    /Sponsored|Gesponsert|Gesponsord|Sponsorowane|Sponsorlu|Sponzorováno|Sponsorisé|Patrocinado|Sponsorizzato|商品推广|スポンサー/gi
+                  )
+              );
             });
-          
+
           // Check each result
-          results.forEach(function(el) {
+          results.forEach(function (el) {
+            // increment position as we traverse products on this page
             position++;
-            var resultAsin = $(el).attr("data-asin");
-            if (asinsToCheck.includes(resultAsin)) {
-              found = true;
-              foundAsin = resultAsin;
+            if (!found) {
+              var resultAsin = $(el).attr("data-asin");
+              if (asinsToCheck.includes(resultAsin)) {
+                found = true;
+                foundAsin = resultAsin;
+                foundPositionInPage = position; // capture first match position
+              }
             }
           });
-          
+
           if (found) {
-            var finalPosition = totalPosition + position;
+            var finalPosition = totalPosition + (foundPositionInPage || position);
             resolve(finalPosition.toString());
           } else if (page >= maxPages) {
             resolve("Not in top 300");
@@ -321,7 +411,7 @@ function getRankForKeyword(asinVariations, keyword, country, maxPages, checkVari
           resolve("Error");
         });
     }
-    
+
     searchPage(1, 0);
   });
 }
@@ -330,15 +420,25 @@ function getRankForKeyword(asinVariations, keyword, country, maxPages, checkVari
 function processMultipleAsins() {
   var progressBar = $("#progress-bar");
   var progressText = $("#progress-bar-text");
-  
+
   // Clear any existing results in the table
   if ($.fn.DataTable.isDataTable("#datatable")) {
     $("#datatable").DataTable().clear().destroy();
     $("#datatable").empty();
     // Recreate table header
-    $("#datatable").html('<thead><tr><th>Ranked ASIN</th><th>Keyword</th><th>Rank</th></tr></thead>');
+    $("#datatable").html(
+      '<thead><tr><th>Ranked ASIN</th><th>Keyword</th><th>Rank</th></tr></thead>'
+    );
   }
-  
+
+  // reset throttle state at the start of a new run
+  if (typeof ThrottleManager.reset === "function") {
+    ThrottleManager.reset();
+  }
+
+  // Initialize DataTable empty so incremental rows and Copy work mid-run
+  displayResults([]);
+
   // Parse ASINs
   var asinInput = $("#asin").val().trim();
   var asinList = [];
@@ -349,14 +449,17 @@ function processMultipleAsins() {
     }
   } catch (err) {
     // Treat as newline-separated list
-    asinList = asinInput.split(/\n/).map(function(a) {
-      return a.trim();
-    }).filter(function(a) {
-      return a.length > 0;
-    });
+    asinList = asinInput
+      .split(/\n/)
+      .map(function (a) {
+        return a.trim();
+      })
+      .filter(function (a) {
+        return a.length > 0;
+      });
   }
-  
-  // Parse Keywords  
+
+  // Parse Keywords
   var kwInput = $("#keywords").val().trim();
   var kwList = [];
   try {
@@ -365,12 +468,14 @@ function processMultipleAsins() {
       throw new Error("Not a 2D array");
     }
   } catch (err) {
-    alert("Keywords must be entered as a 2D array in JSON format. Example: [[\"keyword1\",\"keyword2\"],[\"keyword3\",\"keyword4\"]]");
+    alert(
+      'Keywords must be entered as a 2D array in JSON format. Example: [["keyword1","keyword2"],["keyword3","keyword4"]]'
+    );
     $("#search-btn").prop("disabled", false);
     $("#search-btn").html("Check Ranking");
     return;
   }
-  
+
   // Validate input
   if (asinList.length === 0 || kwList.length === 0) {
     alert("Please enter both ASINs and Keywords");
@@ -378,25 +483,25 @@ function processMultipleAsins() {
     $("#search-btn").html("Check Ranking");
     return;
   }
-  
+
   if (asinList.length !== kwList.length) {
     alert("Number of ASIN groups must match number of keyword groups");
     $("#search-btn").prop("disabled", false);
     $("#search-btn").html("Check Ranking");
     return;
   }
-  
+
   // Start processing
   $("#search-btn").prop("disabled", true);
   $("#search-btn").html("Processing...");
   progressText.html("0%");
   progressBar.width("0%");
-  
+
   var country = $("#country").val();
   var checkVariations = $("#check-rank").is(":checked");
   var allResults = [];
   var currentAsinIndex = 0;
-  
+
   // Process each ASIN with its keywords
   function processNextAsin() {
     if (currentAsinIndex >= asinList.length) {
@@ -408,39 +513,44 @@ function processMultipleAsins() {
       progressBar.width("100%");
       return;
     }
-    
+
     var currentAsin = asinList[currentAsinIndex];
     var currentKeywords = kwList[currentAsinIndex];
-    
+
     // Get ASIN variations
-    getAsinVariations(currentAsin, country).then(function(variations) {
-      var keywordPromises = currentKeywords.map(function(keyword) {
+    getAsinVariations(currentAsin, country).then(function (variations) {
+      var keywordPromises = currentKeywords.map(function (keyword) {
         return getRankForKeyword(variations, keyword, country, 15, checkVariations);
       });
-      
-      Promise.all(keywordPromises).then(function(ranks) {
+
+      Promise.all(keywordPromises).then(function (ranks) {
         // Add results for this ASIN - maintain input order
+        var rowsToAdd = [];
         for (var i = 0; i < currentKeywords.length; i++) {
-          allResults.push([
-            currentAsin,
-            currentKeywords[i],
-            ranks[i]
-          ]);
+          var row = [currentAsin, currentKeywords[i], ranks[i]];
+          allResults.push(row);
+          rowsToAdd.push(row);
         }
-        
+
+        // Append new rows to the table without full re-init
+        if ($.fn.DataTable.isDataTable('#datatable')) {
+          var dt = $('#datatable').DataTable();
+          dt.rows.add(rowsToAdd).draw(false);
+        }
+
         // Process next ASIN
         currentAsinIndex++;
-        
+
         // Update progress after completing current ASIN
         var progress = Math.round((currentAsinIndex / asinList.length) * 100);
         progressText.html(progress + "%");
         progressBar.width(progress + "%");
-        
+
         processNextAsin();
       });
     });
   }
-  
+
   processNextAsin();
 }
 
@@ -451,25 +561,24 @@ function displayResults(results) {
           dom: "Bfrtip",
           buttons: [
       { extend: "excelHtml5", title: "Keyword_Rankings" },
-      { extend: "csvHtml5", title: "Keyword_Rankings" }
+      { extend: "csvHtml5", title: "Keyword_Rankings" },
+      { extend: "copyHtml5", title: null, text: "Copy" },
     ],
     data: results,
     columns: [
       { title: "Ranked ASIN" },
       { title: "Keyword" },
-      { title: "Rank" }
+      { title: "Rank" },
     ],
-    columnDefs: [
-      { orderable: false, targets: [0, 1, 2] }  // すべての列でソートを完全に無効化
-    ],
+    columnDefs: [{ orderable: false, targets: [0, 1, 2] }], // disable sort completely
     paging: false,
-    ordering: false,  // ソートを無効化して入力順を保持
-    order: []  // 初期ソートなし
+    ordering: false, // keep input order
+    order: [], // no initial sort
   });
 }
 
 // Initialize on document ready
-$(document).ready(function() {
+$(document).ready(function () {
   // Hide all login-related UI elements
   $("#login-box").hide();
   $("#userinfo-box").hide();
@@ -478,45 +587,68 @@ $(document).ready(function() {
   $(".tips-login-unsubscriber-box").hide();
   $(".tips-login-subscriber-box").hide();
   $(".amz_notSubscribe_table_data").hide();
-  
+
   // Setup event handlers
-  $("#reset-btn").click(function() {
+  $("#reset-btn").click(function () {
     $("#asin").val("");
     $("#keywords").val("");
     $("#progress-bar-text").html("0%");
     $("#progress-bar").width("0%");
-    
+
     // Clear table results as well
     if ($.fn.DataTable.isDataTable("#datatable")) {
       $("#datatable").DataTable().clear().destroy();
       $("#datatable").empty();
-      $("#datatable").html('<thead><tr><th>Ranked ASIN</th><th>Keyword</th><th>Rank</th></tr></thead>');
+      $("#datatable").html(
+        '<thead><tr><th>Ranked ASIN</th><th>Keyword</th><th>Rank</th></tr></thead>'
+      );
     }
   });
-  
-  $("#search-btn").click(function() {
+
+  $("#search-btn").click(function () {
     // Clear previous results if table exists
     if ($.fn.DataTable.isDataTable("#datatable")) {
       $("#datatable").DataTable().clear().destroy();
-      $("#datatable").empty();  // Remove all table content
+      $("#datatable").empty(); // Remove all table content
       // Recreate table header
-      $("#datatable").html('<thead><tr><th>Ranked ASIN</th><th>Keyword</th><th>Rank</th></tr></thead>');
+      $("#datatable").html(
+        '<thead><tr><th>Ranked ASIN</th><th>Keyword</th><th>Rank</th></tr></thead>'
+      );
     }
-    
+
+    // reset throttle state at a new run
+    if (typeof ThrottleManager.reset === "function") {
+      ThrottleManager.reset();
+    }
+
     processMultipleAsins();
   });
-  
-  $("#cancel-btn").click(function() {
-    // Cancel current processing
-    GLOBAL_CONFIG.ajaxList.forEach(function(ajax) {
-      ajax.abort();
-    });
-    GLOBAL_CONFIG.ajaxList = [];
+
+  // Copy current table to clipboard (TSV) without stopping processing
+  $("#copy-btn").click(function () {
+    try {
+      if ($.fn.DataTable.isDataTable('#datatable')) {
+        var dt = $('#datatable').DataTable();
+        var data = dt.rows({ search: 'applied' }).data().toArray();
+        var lines = data.map(function (row) { return row.join('\t'); });
+        var tsv = ['Ranked ASIN\tKeyword\tRank'].concat(lines).join('\n');
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(tsv);
+        }
+      }
+    } catch (e) { /* no-op */ }
+  });
+
+  $("#cancel-btn").click(function () {
+    // Abort current processing via throttle manager
+    if (typeof ThrottleManager.abortAll === "function") {
+      ThrottleManager.abortAll();
+    }
     $("#search-btn").prop("disabled", false);
     $("#search-btn").html("Check Ranking");
     $("#progress-bar").css("backgroundColor", "red");
   });
-  
+
   // Initialize tooltips
   $('[data-toggle="tooltip"]').tooltip();
 });
